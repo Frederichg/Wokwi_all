@@ -1,0 +1,558 @@
+﻿=====================================================================
+   LEVER CONTROL - VERSION HARDWARE PURE (NPN AND Gate)
+   Instructions pour wokwi.com
+=====================================================================
+
+1. Aller sur https://wokwi.com
+2. Creer un nouveau projet Arduino Uno
+3. Dans l'onglet "sketch.ino", effacer tout et coller la SECTION A
+4. Cliquer sur diagram.json (ou l'onglet schema)
+5. Effacer tout et coller la SECTION B
+6. Appuyer sur le bouton vert "Start" pour lancer la simulation
+
+CONTROLES :
+  - LS Avant   (slide switch gauche)   : gauche=ferme, droite=ouvert
+  - LS Arriere (slide switch centre)    : gauche=ferme, droite=ouvert
+  - Direction  (slide switch droite)    : gauche=avant, droite=arriere
+
+CIRCUIT AND MATERIEL (visible a droite du schema) :
+  - Q1 et Q2 : 2 transistors NPN en serie
+  - R_pullup : 10k tire le noeud vers 5V
+  - R_base1, R_base2 : 10k sur les bases
+  - LED SAFETY rouge : s'allume UNIQUEMENT par le hardware
+    quand les 2 LS sont ouverts (2 NPN conduisent -> noeud=LOW)
+
+=====================================================================
+                    SECTION A  sketch.ino
+=====================================================================
+
+/*
+ * Systeme de Controle de Levier  VERSION HARDWARE PURE
+ * Simulation Wokwi
+ *
+ * ====================================================================
+ * L'Arduino est UNIQUEMENT un observateur + alimentation.
+ * Toute la logique repose sur le HARDWARE :
+ *   - Diodes D1/D2 (simulees en code car Wokwi n'a pas de 1N4007)
+ *   - 2x NPN transistors (Q1+Q2) en SERIE = porte AND materielle
+ *   - Le relais DPDT inverse la polarite du moteur
+ * ====================================================================
+ *
+ * CABLAGE DES LIMIT SWITCHES (slide switches) :
+ *
+ *   Chaque slide switch a 3 broches:
+ *     Pin 1 -> GND          (position gauche = ferme = LOW)
+ *     Pin 2 -> Arduino pin  (signal commun)
+ *     Pin 3 -> 5V           (position droite = ouvert = HIGH)
+ *
+ *   Position gauche (par defaut) = LS FERME = pin LOW = normal
+ *   Position droite (toggle)     = LS OUVERT = pin HIGH = fin de course
+ *
+ * CABLAGE DE LA PORTE AND (NPN en serie) :
+ *
+ *         5V
+ *          |
+ *        [R_pullup 10k]
+ *          |
+ *          +--- NODE ---+--- 5V-[R220]-LED_SAFETY-NODE
+ *          |             |
+ *       (C) Q1           +--- Arduino A0 (observe)
+ *          |
+ *   pin2 --[R 10k]--(B) Q1
+ *          |
+ *       (E) Q1 = (C) Q2
+ *          |
+ *   pin3 --[R 10k]--(B) Q2
+ *          |
+ *       (E) Q2
+ *          |
+ *         GND
+ *
+ *  Logique :
+ *    - LS ferme (gauche) = LOW  -> NPN OFF (ne conduit pas)
+ *    - LS ouvert (droite) = HIGH -> NPN ON  (conduit)
+ *    - UN SEUL ouvert -> un seul NPN conduit -> circuit ouvert -> NODE = HIGH
+ *    - LES DEUX ouverts -> les 2 NPN conduisent -> NODE tire a GND -> LOW
+ *    - LED SAFETY : 5V -> R220 -> LED -> NODE
+ *      S'allume quand NODE = LOW (courant passe de 5V vers GND via les NPN)
+ */
+
+// ======================== BROCHES ========================
+// Entrees  Slide switches (pin1=GND, pin2=signal, pin3=5V)
+#define PIN_LS_AVANT     2   // Limit switch Avant
+#define PIN_LS_ARRIERE   3   // Limit switch Arriere
+#define PIN_DIR_SWITCH   4   // Switch direction (Avant/Arriere)
+#define PIN_AND_GATE    A0   // Lecture du noeud de la porte AND
+
+// Sorties
+#define PIN_RELAY        7   // Commande relais DPDT
+#define PIN_MOTOR_EN     8   // Moteur ON/OFF
+#define PIN_LED_POWER    9   // LED verte  : alimentation 12V
+#define PIN_LED_FWD     10   // LED bleue  : moteur avant
+#define PIN_LED_BWD     11   // LED rouge  : moteur arriere
+#define PIN_LED_D1      12   // LED orange : diode D1 conduit
+#define PIN_LED_D2      13   // LED orange : diode D2 conduit
+// LED SAFETY (rouge) cablee directement au circuit AND (pas Arduino)
+
+// ======================== CONSTANTES ========================
+const unsigned long DEBOUNCE_DELAY = 50;
+const int AND_GATE_THRESHOLD = 512;  // Seuil : <512 = LOW = danger
+
+// ======================== VARIABLES ========================
+bool relayState      = false;
+bool lsAvantOpen     = false;   // true = switch ouvert (HIGH, fin de course)
+bool lsArriereOpen   = false;
+bool motorRunning    = false;
+bool diodeD1Conduct  = false;
+bool diodeD2Conduct  = false;
+bool andGateDanger   = false;
+
+// Debounce
+unsigned long lastDebounceAvant   = 0;
+unsigned long lastDebounceArriere = 0;
+unsigned long lastDebounceDir     = 0;
+bool lastReadAvant   = false;
+bool lastReadArriere = false;
+bool lastReadDir     = false;
+bool dirSwitchState  = false;
+
+// ======================== SETUP ========================
+void setup() {
+  Serial.begin(115200);
+
+  // Slide switches fournissent GND ou 5V -> pas besoin de pull-up
+  pinMode(PIN_LS_AVANT,   INPUT);
+  pinMode(PIN_LS_ARRIERE, INPUT);
+  pinMode(PIN_DIR_SWITCH, INPUT);
+  pinMode(PIN_AND_GATE,   INPUT);
+
+  pinMode(PIN_RELAY,     OUTPUT);
+  pinMode(PIN_MOTOR_EN,  OUTPUT);
+  pinMode(PIN_LED_POWER, OUTPUT);
+  pinMode(PIN_LED_FWD,   OUTPUT);
+  pinMode(PIN_LED_BWD,   OUTPUT);
+  pinMode(PIN_LED_D1,    OUTPUT);
+  pinMode(PIN_LED_D2,    OUTPUT);
+
+  digitalWrite(PIN_RELAY,    LOW);
+  digitalWrite(PIN_MOTOR_EN, LOW);
+  digitalWrite(PIN_LED_FWD,  LOW);
+  digitalWrite(PIN_LED_BWD,  LOW);
+  digitalWrite(PIN_LED_D1,   LOW);
+  digitalWrite(PIN_LED_D2,   LOW);
+  digitalWrite(PIN_LED_POWER, HIGH);
+
+  Serial.println(F("============================================="));
+  Serial.println(F(" Systeme de Levier - VERSION HARDWARE PURE  "));
+  Serial.println(F("============================================="));
+  Serial.println(F(""));
+  Serial.println(F("PORTE AND MATERIELLE (2x NPN en serie) :"));
+  Serial.println(F("  Q1 base <- LS_Avant, Q2 base <- LS_Arriere"));
+  Serial.println(F("  Les 2 ouverts -> 2 NPN conduisent -> NODE=LOW"));
+  Serial.println(F("  -> LED SAFETY rouge s'allume (HARDWARE pur)"));
+  Serial.println(F("  -> Arduino observe via A0 mais ne controle pas"));
+  Serial.println(F(""));
+  Serial.println(F("CONTROLES (3 slide switches) :"));
+  Serial.println(F("  Gauche  = LS_Avant  (gauche=ferme, droite=ouvert)"));
+  Serial.println(F("  Centre  = LS_Arriere(gauche=ferme, droite=ouvert)"));
+  Serial.println(F("  Droite  = Direction (gauche=avant, droite=arriere)"));
+  Serial.println(F(""));
+  Serial.println(F("LEDs :"));
+  Serial.println(F("  Verte        = Alimentation 12V"));
+  Serial.println(F("  Bleue        = Moteur AVANT"));
+  Serial.println(F("  Rouge (LEDs) = Moteur ARRIERE"));
+  Serial.println(F("  Orange (x2)  = Diodes D1/D2 en bypass"));
+  Serial.println(F("  ROUGE (AND)  = DANGER: 2 limites ouvertes"));
+  Serial.println(F("============================================="));
+  Serial.println();
+}
+
+// ======================== LOOP ========================
+void loop() {
+  readInputs();
+  readAndGate();
+  simulateHardwareCircuit();
+  updateOutputs();
+  delay(10);
+}
+
+// ======================== LECTURE DES ENTREES ========================
+void readInputs() {
+  // Slide switches : gauche=GND(LOW)=ferme, droite=5V(HIGH)=ouvert
+  bool readAvant   = digitalRead(PIN_LS_AVANT);    // HIGH = ouvert
+  bool readArriere = digitalRead(PIN_LS_ARRIERE);   // HIGH = ouvert
+  bool readDir     = digitalRead(PIN_DIR_SWITCH);   // HIGH = arriere
+
+  // Debounce LS_Avant
+  if (readAvant != lastReadAvant) lastDebounceAvant = millis();
+  if ((millis() - lastDebounceAvant) > DEBOUNCE_DELAY) {
+    if (readAvant != lsAvantOpen) {
+      lsAvantOpen = readAvant;
+      Serial.print(F(">> LS_Avant : "));
+      Serial.println(lsAvantOpen ? F("OUVERT (fin de course)") : F("FERME (libre)"));
+    }
+  }
+  lastReadAvant = readAvant;
+
+  // Debounce LS_Arriere
+  if (readArriere != lastReadArriere) lastDebounceArriere = millis();
+  if ((millis() - lastDebounceArriere) > DEBOUNCE_DELAY) {
+    if (readArriere != lsArriereOpen) {
+      lsArriereOpen = readArriere;
+      Serial.print(F(">> LS_Arriere : "));
+      Serial.println(lsArriereOpen ? F("OUVERT (fin de course)") : F("FERME (libre)"));
+    }
+  }
+  lastReadArriere = readArriere;
+
+  // Debounce Direction
+  if (readDir != lastReadDir) lastDebounceDir = millis();
+  if ((millis() - lastDebounceDir) > DEBOUNCE_DELAY) {
+    if (readDir != dirSwitchState) {
+      dirSwitchState = readDir;
+      relayState = dirSwitchState;
+      Serial.print(F("=> Direction : "));
+      Serial.println(relayState ? F("ARRIERE") : F("AVANT"));
+    }
+  }
+  lastReadDir = readDir;
+}
+
+// ======================== LECTURE DE LA PORTE AND MATERIELLE ========================
+void readAndGate() {
+  // Le noeud (collecteur Q1 + pullup 10k) est lu sur A0 :
+  //   ~5V (HIGH) = normal : au moins un NPN bloque, pas de chemin vers GND
+  //   ~0V (LOW)  = DANGER : les 2 NPN conduisent, noeud tire a GND
+  int andValue = analogRead(PIN_AND_GATE);
+  bool newDanger = (andValue < AND_GATE_THRESHOLD);
+
+  if (newDanger != andGateDanger) {
+    andGateDanger = newDanger;
+    if (andGateDanger) {
+      Serial.println(F(""));
+      Serial.println(F("!! ========================================= !!"));
+      Serial.println(F("!! PORTE AND HARDWARE : DANGER DETECTE       !!"));
+      Serial.println(F("!! Les 2 NPN conduisent (2 limites ouvertes) !!"));
+      Serial.println(F("!! LED SAFETY rouge allumee par le CIRCUIT   !!"));
+      Serial.println(F("!! Moteur coupe par le HARDWARE              !!"));
+      Serial.println(F("!! ========================================= !!"));
+      Serial.println(F(""));
+    } else {
+      Serial.println(F("   Porte AND : normal (au moins un LS ferme)"));
+    }
+  }
+}
+
+// ======================== SIMULATION DU CIRCUIT HARDWARE ========================
+void simulateHardwareCircuit() {
+  diodeD1Conduct = false;
+  diodeD2Conduct = false;
+  motorRunning   = false;
+
+  // Porte AND materielle detecte danger -> moteur coupe par hardware
+  if (andGateDanger) {
+    motorRunning = false;
+    return;
+  }
+
+  if (!relayState) {
+    // DIRECTION AVANT
+    bool pathAvant;
+    if (!lsAvantOpen) {
+      pathAvant = true;
+    } else {
+      pathAvant = false;  // D1 bloque en sens avant
+    }
+
+    bool pathArriere;
+    if (!lsArriereOpen) {
+      pathArriere = true;
+    } else {
+      pathArriere = true;  // D2 bypass en sens avant
+      diodeD2Conduct = true;
+    }
+
+    motorRunning = pathAvant && pathArriere;
+
+  } else {
+    // DIRECTION ARRIERE
+    bool pathArriere;
+    if (!lsArriereOpen) {
+      pathArriere = true;
+    } else {
+      pathArriere = false;  // D2 bloque en sens arriere
+    }
+
+    bool pathAvant;
+    if (!lsAvantOpen) {
+      pathAvant = true;
+    } else {
+      pathAvant = true;  // D1 bypass en sens arriere
+      diodeD1Conduct = true;
+    }
+
+    motorRunning = pathAvant && pathArriere;
+  }
+
+  static bool prevMotor = false;
+  if (motorRunning != prevMotor) {
+    if (motorRunning) {
+      Serial.print(F("   MOTEUR: TOURNE ("));
+      Serial.print(relayState ? F("arriere") : F("avant"));
+      Serial.println(F(")"));
+      if (diodeD1Conduct) Serial.println(F("   >> Diode D1 bypass LS_Avant"));
+      if (diodeD2Conduct) Serial.println(F("   >> Diode D2 bypass LS_Arriere"));
+    } else {
+      Serial.println(F("   MOTEUR: ARRETE"));
+    }
+    prevMotor = motorRunning;
+  }
+}
+
+// ======================== MISE A JOUR DES SORTIES ========================
+void updateOutputs() {
+  digitalWrite(PIN_RELAY, relayState ? HIGH : LOW);
+  digitalWrite(PIN_MOTOR_EN, motorRunning ? HIGH : LOW);
+
+  if (motorRunning && !relayState) {
+    digitalWrite(PIN_LED_FWD, HIGH);
+    digitalWrite(PIN_LED_BWD, LOW);
+  } else if (motorRunning && relayState) {
+    digitalWrite(PIN_LED_FWD, LOW);
+    digitalWrite(PIN_LED_BWD, HIGH);
+  } else {
+    digitalWrite(PIN_LED_FWD, LOW);
+    digitalWrite(PIN_LED_BWD, LOW);
+  }
+
+  digitalWrite(PIN_LED_D1, diodeD1Conduct && motorRunning ? HIGH : LOW);
+  digitalWrite(PIN_LED_D2, diodeD2Conduct && motorRunning ? HIGH : LOW);
+}
+
+=====================================================================
+                 SECTION B  diagram.json
+=====================================================================
+
+{
+  "version": 1,
+  "author": "Lever Control - Hardware AND Gate",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "wokwi-arduino-uno",
+      "id": "uno",
+      "top": 340,
+      "left": 220,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-slide-switch",
+      "id": "sw_ls_avant",
+      "top": 30,
+      "left": 50,
+      "attrs": { "label": "LS Avant" }
+    },
+    {
+      "type": "wokwi-slide-switch",
+      "id": "sw_ls_arriere",
+      "top": 30,
+      "left": 200,
+      "attrs": { "label": "LS Arriere" }
+    },
+    {
+      "type": "wokwi-slide-switch",
+      "id": "sw_direction",
+      "top": 30,
+      "left": 420,
+      "attrs": { "label": "Direction" }
+    },
+    {
+      "type": "wokwi-relay-module",
+      "id": "relay1",
+      "top": 640,
+      "left": 220,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-npn-bipolar-transistor",
+      "id": "q1",
+      "top": 180,
+      "left": 680,
+      "attrs": { "label": "Q1 (LS_Avant)" }
+    },
+    {
+      "type": "wokwi-npn-bipolar-transistor",
+      "id": "q2",
+      "top": 310,
+      "left": 680,
+      "attrs": { "label": "Q2 (LS_Arriere)" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_pullup",
+      "top": 100,
+      "left": 660,
+      "rotate": 90,
+      "attrs": { "resistance": "10000" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_base1",
+      "top": 200,
+      "left": 560,
+      "attrs": { "resistance": "10000" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_base2",
+      "top": 330,
+      "left": 560,
+      "attrs": { "resistance": "10000" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_safety",
+      "top": 160,
+      "left": 820,
+      "attrs": { "color": "red", "label": "SAFETY" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_safety",
+      "top": 110,
+      "left": 820,
+      "rotate": 90,
+      "attrs": { "resistance": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_power",
+      "top": 120,
+      "left": 50,
+      "attrs": { "color": "green", "label": "12V Power" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_power",
+      "top": 130,
+      "left": 120,
+      "attrs": { "resistance": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_fwd",
+      "top": 180,
+      "left": 50,
+      "attrs": { "color": "blue", "label": "Motor FWD" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_fwd",
+      "top": 190,
+      "left": 120,
+      "attrs": { "resistance": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_bwd",
+      "top": 240,
+      "left": 50,
+      "attrs": { "color": "red", "label": "Motor BWD" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_bwd",
+      "top": 250,
+      "left": 120,
+      "attrs": { "resistance": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_d1",
+      "top": 450,
+      "left": 680,
+      "attrs": { "color": "orange", "label": "Diode D1" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_d1",
+      "top": 460,
+      "left": 610,
+      "attrs": { "resistance": "220" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_d2",
+      "top": 510,
+      "left": 680,
+      "attrs": { "color": "orange", "label": "Diode D2" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_d2",
+      "top": 520,
+      "left": 610,
+      "attrs": { "resistance": "220" }
+    }
+  ],
+  "connections": [
+    ["sw_ls_avant:1", "uno:GND.1", "black", []],
+    ["sw_ls_avant:2", "uno:2", "orange", []],
+    ["sw_ls_avant:3", "uno:5V", "red", []],
+
+    ["sw_ls_arriere:1", "uno:GND.1", "black", []],
+    ["sw_ls_arriere:2", "uno:3", "orange", []],
+    ["sw_ls_arriere:3", "uno:5V", "red", []],
+
+    ["sw_direction:1", "uno:GND.1", "black", []],
+    ["sw_direction:2", "uno:4", "cyan", []],
+    ["sw_direction:3", "uno:5V", "red", []],
+
+    ["relay1:VCC", "uno:5V", "red", []],
+    ["relay1:GND", "uno:GND.2", "black", []],
+    ["relay1:IN", "uno:7", "purple", []],
+
+    ["r_pullup:1", "uno:5V", "red", []],
+    ["r_pullup:2", "q1:C", "gold", []],
+
+    ["r_base1:1", "uno:2", "orange", []],
+    ["r_base1:2", "q1:B", "orange", []],
+
+    ["q1:E", "q2:C", "gold", []],
+
+    ["r_base2:1", "uno:3", "orange", []],
+    ["r_base2:2", "q2:B", "orange", []],
+
+    ["q2:E", "uno:GND.2", "black", []],
+
+    ["r_safety:1", "uno:5V", "red", []],
+    ["r_safety:2", "led_safety:A", "red", []],
+    ["led_safety:C", "q1:C", "gold", []],
+
+    ["q1:C", "uno:A0", "gold", []],
+
+    ["uno:9", "r_power:1", "green", []],
+    ["r_power:2", "led_power:A", "green", []],
+    ["led_power:C", "uno:GND.1", "black", []],
+
+    ["uno:10", "r_fwd:1", "#4287f5", []],
+    ["r_fwd:2", "led_fwd:A", "#4287f5", []],
+    ["led_fwd:C", "uno:GND.1", "black", []],
+
+    ["uno:11", "r_bwd:1", "red", []],
+    ["r_bwd:2", "led_bwd:A", "red", []],
+    ["led_bwd:C", "uno:GND.1", "black", []],
+
+    ["uno:12", "r_d1:1", "#e6a817", []],
+    ["r_d1:2", "led_d1:A", "#e6a817", []],
+    ["led_d1:C", "uno:GND.2", "black", []],
+
+    ["uno:13", "r_d2:1", "#e6a817", []],
+    ["r_d2:2", "led_d2:A", "#e6a817", []],
+    ["led_d2:C", "uno:GND.2", "black", []]
+  ]
+}
+
+=====================================================================
+                       FIN DU FICHIER
+=====================================================================
