@@ -1,0 +1,16 @@
+ESP32-DEVKITC-32E
+
+TLP621 Optocouple
+
+CAP FILM 0.1UF 10% 250VDC RADIAL for IR
+
+LTR301 LTR302 Emiteur TSAL6200
+
+ULN2002AN
+
+AND gate: SN74HC08N
+
+Multiplexer : MCP23017E
+
+|  |
+| - |
